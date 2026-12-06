@@ -115,6 +115,32 @@ func TestSanitizeMessages(t *testing.T) {
 		assert.Contains(t, result[1].Content, "&lt;system&gt;")
 	})
 
+	t.Run("orphaned tool after user merges into user", func(t *testing.T) {
+		messages := []chat.Message{
+			{Role: "system", Content: "system"},
+			{Role: "user", Content: "follow up"},
+			{Role: "tool", Content: "res", ToolCallID: "missing", Name: "search"},
+		}
+		result := SanitizeMessages(messages)
+		require.Len(t, result, 2)
+		assert.Equal(t, "user", result[1].Role)
+		assert.Contains(t, result[1].Content, "follow up")
+		assert.Contains(t, result[1].Content, "<untrusted_tool_result")
+	})
+
+	t.Run("consecutive orphaned tools merge into one user", func(t *testing.T) {
+		messages := []chat.Message{
+			{Role: "system", Content: "system"},
+			{Role: "tool", Content: "r1", ToolCallID: "m1", Name: "t1"},
+			{Role: "tool", Content: "r2", ToolCallID: "m2", Name: "t2"},
+		}
+		result := SanitizeMessages(messages)
+		require.Len(t, result, 2)
+		assert.Equal(t, "user", result[1].Role)
+		assert.Contains(t, result[1].Content, "r1")
+		assert.Contains(t, result[1].Content, "r2")
+	})
+
 	t.Run("empty slice", func(t *testing.T) {
 		result := SanitizeMessages(nil)
 		assert.Empty(t, result)
