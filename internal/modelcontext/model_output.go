@@ -49,7 +49,8 @@ func (r *sourceRegistry) ModelOutput(result *types.ToolResult) string {
 			mode = "semantic"
 		}
 		output := r.modelKnowledgeOutput(mode, mapsValue(result.Data["results"]), result.Output)
-		return annotateSearchNotes(r.annotateModeFallbacks(output, result.Data), result.Data)
+		output = annotateSearchNotes(r.annotateModeFallbacks(output, result.Data), result.Data)
+		return r.annotateAlreadyReturned(output, result.Data)
 	case "knowledge_chunks_list":
 		return r.modelKnowledgeChunksOutput(result.Data, result.Output)
 	case "document_info":
@@ -436,6 +437,25 @@ func annotateSearchNotes(output string, data map[string]interface{}) string {
 			escapeText(failure))
 	}
 	return strings.TrimSuffix(output, "</retrieval>") + b.String() + "</retrieval>"
+}
+
+// annotateAlreadyReturned tells the model which matching chunks were omitted
+// because their bodies were already returned in an earlier search_knowledge
+// call in the same run, rewriting known chunk IDs to chunk://N handles.
+func (r *sourceRegistry) annotateAlreadyReturned(output string, data map[string]interface{}) string {
+	ids := stringSliceValue(data["already_returned_chunk_ids"])
+	if len(ids) == 0 || !strings.HasSuffix(output, "</retrieval>") {
+		return output
+	}
+	handles := make([]string, len(ids))
+	for i, id := range ids {
+		handles[i] = r.CompactKnownText(id)
+	}
+	note := fmt.Sprintf(
+		"  <already_returned count=\"%d\" chunks=\"%s\">These matching chunks were already returned in an earlier search_knowledge call in this run; their bodies are omitted to avoid duplication. Reuse them or call read_document on a chunk handle if you need surrounding context.</already_returned>\n",
+		len(handles), escapeAttr(strings.Join(handles, ", ")),
+	)
+	return strings.TrimSuffix(output, "</retrieval>") + note + "</retrieval>"
 }
 
 // annotateWebSearchNotes restates a clamped count inside the retrieval block.

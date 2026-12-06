@@ -122,6 +122,11 @@ type SearchKnowledgeTool struct {
 	// contextImages attaches the images of results found by an image's own
 	// vector, for a model that can see them; see WithContextImages.
 	contextImages bool
+	// seenChunks tracks chunk IDs already returned to the model in earlier
+	// Execute calls of this tool instance (one agent run), so repeated or
+	// rephrased searches do not re-inject identical chunk bodies.
+	seenMu     sync.Mutex
+	seenChunks map[string]struct{}
 }
 
 // WithContextImages attaches to the result the images of the results that
@@ -158,6 +163,7 @@ func NewSearchKnowledgeTool(
 		searchTargets:        searchTargets,
 		rerankModel:          rerankModel,
 		config:               cfg,
+		seenChunks:           make(map[string]struct{}),
 	}
 }
 
@@ -288,6 +294,13 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 	// text reranker could not judge) skip MMR and the limit, and follow the
 	// ranked results.
 	ranked, keptOutside := splitKeptOutsideTopK(ranked)
+	var alreadySeenIDs []string
+	if t.patternFilter == nil {
+		var seenRanked, seenKept []string
+		ranked, seenRanked = t.filterUnseen(ranked)
+		keptOutside, seenKept = t.filterUnseen(keptOutside)
+		alreadySeenIDs = mergeUniqueIDs(seenRanked, seenKept)
+	}
 	if len(ranked) > 0 {
 		if selected := selectMMR(ctx, ranked, min(len(ranked), retrievalLimit)); len(selected) > 0 {
 			ranked = selected
@@ -333,7 +346,15 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 	if omitted > 0 {
 		result.Data["omitted_for_budget"] = omitted
 	}
-	t.attachContextImages(ctx, result, final[:len(final)-omitted])
+	shown := final[:len(final)-omitted]
+	if t.patternFilter == nil && len(shown) > 0 {
+		t.markSeen(shown)
+	}
+	if len(alreadySeenIDs) > 0 {
+		result.Data["already_returned_chunk_ids"] = alreadySeenIDs
+		result.Data["already_returned_count"] = len(alreadySeenIDs)
+	}
+	t.attachContextImages(ctx, result, shown)
 	if len(searchFailures) > 0 {
 		result.Data["partial_failures"] = searchFailures
 	}
@@ -345,6 +366,72 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 		result.Output = emptySearchStatement(query, result.Data, len(kbIDs))
 	}
 	return result, nil
+}
+
+// filterUnseen partitions results into chunks not yet shown in this tool run
+// and the unique chunk IDs that were already returned in earlier calls.
+func (t *SearchKnowledgeTool) filterUnseen(results []*searchResultWithMeta) (unseen []*searchResultWithMeta, seenIDs []string) {
+	t.seenMu.Lock()
+	defer t.seenMu.Unlock()
+	if len(t.seenChunks) == 0 {
+		return results, nil
+	}
+	seenSet := make(map[string]struct{})
+	for _, r := range results {
+		if r == nil || r.SearchResult == nil {
+			continue
+		}
+		if r.ID != "" {
+			if _, ok := t.seenChunks[r.ID]; ok {
+				if _, added := seenSet[r.ID]; !added {
+					seenSet[r.ID] = struct{}{}
+					seenIDs = append(seenIDs, r.ID)
+				}
+				continue
+			}
+		}
+		unseen = append(unseen, r)
+	}
+	return unseen, seenIDs
+}
+
+// markSeen records the chunk IDs actually shown to the model so subsequent
+// search_knowledge calls in the same run do not repeat their bodies.
+func (t *SearchKnowledgeTool) markSeen(results []*searchResultWithMeta) {
+	t.seenMu.Lock()
+	defer t.seenMu.Unlock()
+	if t.seenChunks == nil {
+		t.seenChunks = make(map[string]struct{})
+	}
+	for _, r := range results {
+		if r != nil && r.SearchResult != nil && r.ID != "" {
+			t.seenChunks[r.ID] = struct{}{}
+		}
+	}
+}
+
+func mergeUniqueIDs(a, b []string) []string {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, id := range a {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	for _, id := range b {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // splitKeptOutsideTopK separates the results kept outside the rerank top-k
@@ -445,7 +532,13 @@ func (t *SearchKnowledgeTool) formatWithinBudget(
 func emptySearchStatement(query string, data map[string]interface{}, kbCount int) string {
 	mode, _ := data["mode"].(string)
 	msg := fmt.Sprintf("No matching chunks for %q (mode=%s) in %d knowledge base(s).", query, mode, kbCount)
-	if rejected, _ := data["rerank_rejected"].(int); rejected > 0 {
+	if alreadyIDs, _ := data["already_returned_chunk_ids"].([]string); len(alreadyIDs) > 0 {
+		msg = fmt.Sprintf(
+			"All %d matching chunk(s) for %q (mode=%s) were already returned in earlier search_knowledge calls: %s. "+
+				"Reuse those passages (or call read_document on their chunk handles) or rephrase with different terms to find new evidence.",
+			len(alreadyIDs), query, mode, strings.Join(alreadyIDs, ", "),
+		)
+	} else if rejected, _ := data["rerank_rejected"].(int); rejected > 0 {
 		msg = fmt.Sprintf("No chunk passed the relevance check for %q (mode=%s) in %d knowledge base(s): "+
 			"retrieval found %d candidate chunks but the relevance model scored none of them as answering the "+
 			"query. Repeating the same query in another mode usually will not help; rephrase with terms the "+
